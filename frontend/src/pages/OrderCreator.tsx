@@ -118,6 +118,49 @@ export default function OrderCreator() {
   const updateRow = (i: number, patch: Partial<OrderItemInput>) =>
     setRows((v) => v.map((it, idx) => (idx === i ? { ...it, ...patch } : it)));
 
+// 计算 plan_kg：把当前订单每行的（数量 * 规格换算KG）汇总
+function calcPlanKg(rows: Row[]): number {
+  // 你之前已经写了 `规格装量KG(specText)`，这里直接调用
+  const kg = rows.reduce((acc, r) => acc + (Number(r.qty) || 0) * 规格装量KG(r.spec), 0);
+  return Number(kg.toFixed(6));
+}
+
+async function handleCommitReserve() {
+  try {
+    setSubmitting(true);
+    const plan_kg = calcPlanKg(rows);
+    const payload = {
+      order_id: createdOrderId ?? undefined, // 可选
+      items: [{
+        product_id: rows[0]?.productId || '25079',      // 简化：用第一行的成品信息（你也可以做多行合并）
+        formula_id:  rows[0]?.formulaId  || 'F-MEO-30',
+        formula_version: rows[0]?.formulaVer || '3.0',
+        plan_kg,
+      }]
+    };
+    const res = await commitReserve(payload);
+    setReserveId(res.reserve_id);
+    setNotice({ type: 'ok', text: `预留成功，单号 #${res.reserve_id}` });
+  } catch (e:any) {
+    setNotice({ type: 'error', text: e.message || '预留失败' });
+  } finally {
+    setSubmitting(false);
+  }
+}
+
+async function handleCancelReserve() {
+  if (!reserveId) { setNotice({ type: 'error', text: '无可释放的预留' }); return; }
+  try {
+    setSubmitting(true);
+    const res = await cancelReserve(reserveId);
+    setNotice({ type: 'ok', text: `已释放预留 #${res.reserve_id}` });
+    setReserveId(undefined);
+  } catch (e:any) {
+    setNotice({ type: 'error', text: e.message || '释放失败' });
+  } finally {
+    setSubmitting(false);
+  }
+
   async function onSubmit() {
     if (submitting) return;
     setSubmitting(true);
@@ -297,6 +340,12 @@ export default function OrderCreator() {
           </table>
           <div style={{ marginTop: 8, color: '#666' }}>* 红色行表示缺料，需要先安排采购或调整批量。</div>
         </div>
+        <div style={{ marginTop: 12, display: 'flex', gap: 12 }}>
+          <button disabled={submitting} onClick={handleCommitReserve}>预留（锁库）</button>
+          <button disabled={submitting || !reserveId} onClick={handleCancelReserve}>释放预留</button>
+         {reserveId ? <span>当前预留单：#{reserveId}</span> : null}
+       </div>
+
       )}
 
       <section className="flex items-center gap-3">
