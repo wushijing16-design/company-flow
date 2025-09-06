@@ -1,32 +1,19 @@
-# Node / frontend
-node_modules/
-dist/
+﻿# Node / Vite
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
 *.log
-pnpm-lock.yaml
-yarn.lock
-.vite/
-coverage/
 
-# Python / backend
-.venv/
-venv/
-__pycache__/
+# Python / Flask
+backend/__pycache__/
+backend/.pytest_cache/
+backend/.venv/
+backend/venv/
 *.pyc
-*.pyo
-*.pyd
-*.egg-info/
-.build/
-.eggs/
-.cache/
 
-# Local env & DB
+# Env / IDE
 .env
-*.sqlite
-*.sqlite3
-orders.db
-
-# IDE / OS
+*.env
 .vscode/
 .idea/
 .DS_Store
-Thumbs.db
