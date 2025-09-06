@@ -1,0 +1,32 @@
+# Node / frontend
+node_modules/
+dist/
+*.log
+pnpm-lock.yaml
+yarn.lock
+.vite/
+coverage/
+
+# Python / backend
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.build/
+.eggs/
+.cache/
+
+# Local env & DB
+.env
+*.sqlite
+*.sqlite3
+orders.db
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

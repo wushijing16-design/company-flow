@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>销售订单 {{ order.order_no }}</title>
+<style>
+  /* 中文字体回退，确保不同机器渲染一致 */
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", "SimSun", Arial, sans-serif;
+    font-size: 12px;
+    color: #000;
+  }
+  h1 { font-size: 20px; text-align: center; margin: 0 0 10px; letter-spacing: 2px; }
+
+  .meta { width:100%; border-collapse: collapse; margin-bottom: 8px; }
+  .meta td { padding: 3px 0; }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td { border: 1px solid #222; padding: 6px; }
+  th { background: #f5f5f5; }
+  .num { text-align: right; }
+
+  /* 让表头在分页后重复显示，避免跨页丢表头 */
+  thead { display: table-header-group; }
+  tfoot { display: table-footer-group; }
+  tr { page-break-inside: avoid; }
+
+  .sign {
+    margin-top: 18px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .sign .box {
+    width: 32%;
+    border: 1px dashed #aaa;
+    padding: 10px;
+    min-height: 60px;
+  }
+  .muted { color:#666; font-size: 11px; }
+</style>
+</head>
+<body>
+
+  <!-- 公司抬头（可替换为真实公司名/Logo） -->
+  <h1>销售订单</h1>
+
+  <table class="meta">
+    <tr>
+      <td>订单号：<strong>{{ order.order_no }}</strong></td>
+      <td>客户：{{ order.customer_id }}</td>
+      <td style="text-align:right;">下单日期：{{ order.order_date }}</td>
+    </tr>
+  </table>
+
+  <table>
+    <thead>
+      <tr>
+        <th style="width:36px;">序</th>
+        <th>成品编码</th>
+        <th>规格</th>
+        <th style="width:70px;">数量</th>
+        <th style="width:70px;">单价</th>
+        <th style="width:80px;">行小计</th>
+        <th>配方编号/版本</th>
+        <th>备注</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for it in order.items %}
+      <tr>
+        <td class="num">{{ loop.index }}</td> <!-- 1 开始 -->
+        <td>{{ it.product_id }}</td>
+        <td>{{ it.spec_text }}</td>
+        <td class="num">{{ '%.3f'|format(it.qty) }} {{ it.unit }}</td>
+        <td class="num">{{ '%.2f'|format(it.unit_price) }}</td>
+        <td class="num">{{ '%.2f'|format(it.line_total) }}</td>
+        <td>{{ it.formula_id }} / {{ it.formula_version }}</td>
+        <td>{{ it.notes }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <p style="text-align:right; margin-top:8px;">
+    小计：¥{{ '%.2f'|format(subtotal) }}　
+    税率：{{ '%.2f'|format(order.tax_rate) }}　
+    税额：¥{{ '%.2f'|format(tax_amount) }}　
+    合计：<strong>¥{{ '%.2f'|format(grand_total) }}</strong>
+  </p>
+
+  {% if order.remarks %}
+  <p class="muted">备注：{{ order.remarks }}</p>
+  {% endif %}
+
+  <!-- 签字/盖章区（按需保留） -->
+  <div class="sign">
+    <div class="box">业务员签字：</div>
+    <div class="box">客户签字：</div>
+    <div class="box">审核/盖章：</div>
+  </div>
+
+</body>
+</html>

@@ -1,0 +1,2 @@
+item_id,order_id,product_id,formula_id,formula_version,spec_text,unit,qty,unit_price,discount,tax_included,line_total,notes
+1,1,25079,F-MEO-30,3.0,20ml,pcs,1.0,10.0,0.0,True,10.0,
