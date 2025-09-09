@@ -89,6 +89,21 @@ class Inventory(Base):
     qty = Column(Numeric(18,3), default=Decimal("0"))        # 总存量
     reserved = Column(Numeric(18,3), default=Decimal("0"))   # 已预留
     material = relationship("Material")
+# === 新增：预留单头/行 ===
+class MfgReserveHdr(Base):
+    __tablename__ = "mfg_reserve_hdr"
+    id = Column(Integer, primary_key=True)
+    source_order_id = Column(Integer, nullable=True)    # 可选：来源销售订单 ID
+    status = Column(String(16), default="reserved")     # reserved / released
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+class MfgReserveLine(Base):
+    __tablename__ = "mfg_reserve_line"
+    id = Column(Integer, primary_key=True)
+    hdr_id = Column(Integer, ForeignKey("mfg_reserve_hdr.id"), index=True)
+    material_id = Column(Integer, ForeignKey("materials.id"))
+    qty = Column(Numeric(18, 3), nullable=False)        # 本次预留数量（kg）
+    material = relationship("Material")
 
 
 app = Flask(__name__)
@@ -388,6 +403,143 @@ def mfg_preview():
         return jsonify({"materials": result})
     finally:
         session.close()
+        
+@app.post("/mfg/commit")
+def mfg_commit():
+    """
+    body: {
+      "order_id": 22,              # 可选：来源销售订单 ID
+      "items":[
+        {"product_id":"25079","formula_id":"F-MEO-30","formula_version":"3.0","plan_kg": 0.02}
+      ]
+    }
+    """
+    data = request.get_json(force=True)
+    items = data.get("items") or []
+    if not items:
+        return jsonify({"error":"items empty"}), 400
+
+    session = Session()
+    try:
+        # 计算所有原料需求（与 /mfg/preview 相同思路）
+        from decimal import Decimal
+        req_map = {}
+        for it in items:
+            pid = it.get("product_id")
+            code = it.get("formula_id")
+            ver  = it.get("formula_version")
+            plan_kg = Decimal(str(it.get("plan_kg", 0) or 0))
+
+            hdr = session.query(FormulaHeader).filter_by(
+                product_id=pid, code=code, version=ver
+            ).first()
+            if not hdr:
+                session.rollback()
+                return jsonify({"error": f"配方不存在: {pid} / {code} / {ver}"}), 400
+
+            for fi in session.query(FormulaItem).filter_by(hdr_id=hdr.id).all():
+                need = plan_kg * fi.qty_per_kg
+                req_map[fi.material_id] = req_map.get(fi.material_id, Decimal("0")) + need
+
+        # 检查库存是否足够
+        mat_ids = list(req_map.keys())
+        inv_rows = session.query(Inventory).filter(Inventory.material_id.in_(mat_ids)).all()
+        inv_index = {}
+        for inv in inv_rows:
+            d = inv_index.setdefault(inv.material_id, {"stock": Decimal("0"), "reserved": Decimal("0")})
+            d["stock"] += inv.qty
+            d["reserved"] += inv.reserved
+
+        shortages = []
+        for mid, need in req_map.items():
+            inv = inv_index.get(mid, {"stock": Decimal("0"), "reserved": Decimal("0")})
+            available = inv["stock"] - inv["reserved"]
+            if available < need:
+                mat = session.get(Material, mid)
+                shortages.append({
+                    "material_no": mat.mat_no,
+                    "material_name": mat.name,
+                    "need": float(need),
+                    "available": float(available),
+                    "shortage": float(need - available)
+                })
+
+        if shortages:
+            session.rollback()
+            return jsonify({"error":"库存不足，无法预留", "shortages": shortages}), 409
+
+        # 创建预留单，并把 reserved 加上
+        hdr = MfgReserveHdr(source_order_id=data.get("order_id"))
+        session.add(hdr); session.flush()
+
+        result_lines = []
+        for mid, need in req_map.items():
+            # 更新库存预留
+            inv = session.query(Inventory).filter(Inventory.material_id==mid).first()
+            if not inv:
+                inv = Inventory(material_id=mid, qty=Decimal("0"), reserved=Decimal("0"))
+                session.add(inv); session.flush()
+            inv.reserved = (inv.reserved or Decimal("0")) + need
+
+            line = MfgReserveLine(hdr_id=hdr.id, material_id=mid, qty=need)
+            session.add(line); session.flush()
+
+            mat = session.get(Material, mid)
+            result_lines.append({
+                "material_no": mat.mat_no,
+                "material_name": mat.name,
+                "qty": float(need)
+            })
+
+        session.commit()
+        return jsonify({
+            "reserve_id": hdr.id,
+            "status": "reserved",
+            "lines": result_lines
+        })
+    except Exception as e:
+        session.rollback()
+        return jsonify({"error": str(e)}), 500
+    finally:
+        session.close()
+
+@app.post("/mfg/cancel")
+def mfg_cancel():
+    """
+    body: { "reserve_id": 1 }
+    """
+    data = request.get_json(force=True)
+    rid = data.get("reserve_id")
+    if not rid:
+        return jsonify({"error":"reserve_id required"}), 400
+
+    session = Session()
+    try:
+        hdr = session.get(MfgReserveHdr, rid)
+        if not hdr:
+            return jsonify({"error":"reserve not found"}), 404
+        if hdr.status == "released":
+            return jsonify({"error":"already released"}), 400
+
+        lines = session.query(MfgReserveLine).filter_by(hdr_id=hdr.id).all()
+        for ln in lines:
+            inv = session.query(Inventory).filter(Inventory.material_id==ln.material_id).first()
+            if not inv:
+                continue
+            inv.reserved = (inv.reserved or 0) - ln.qty
+            if inv.reserved < 0:
+                inv.reserved = 0
+
+        hdr.status = "released"
+        session.commit()
+        return jsonify({"reserve_id": hdr.id, "status": "released"})
+    except Exception as e:
+        session.rollback()
+        return jsonify({"error": str(e)}), 500
+    finally:
+        session.close()
+
+
 
         
 def seed_demo_mfg_data(session):

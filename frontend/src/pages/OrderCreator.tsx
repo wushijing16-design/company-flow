@@ -1,8 +1,24 @@
-import React, { useMemo, useState } from 'react';
-import { postJSON, safeErrorMessage, getJSON, API_BASE } from '../api';
-import type { CreateOrderInput, CreateOrderResp, OrderItemInput } from '../types';
+import React, { useMemo, useState } from "react";
+import { API_BASE, getJSON, postJSON, mfgPreview, mfgReserve, mfgCancelReserve } from "../api";
+import type { CreateOrderInput, CreateOrderResp, OrderItemInput } from "../types";
 
-type MfgMaterialRow = {
+/** 将“20ml / 30ml / 0.5kg / 200g …”换算成每个成品的 kg 重量 */
+function kgPerUnit(specText: string): number {
+  if (!specText) return 0;
+  const ml = /(\d+(?:\.\d+)?)\s*ml/i.exec(specText)?.[1];
+  if (ml) return parseFloat(ml) / 1000;           // 1ml≈1g≈0.001kg
+
+  const kg = /(\d+(?:\.\d+)?)\s*kg/i.exec(specText)?.[1];
+  if (kg) return parseFloat(kg);
+
+  const g = /(\d+(?:\.\d+)?)\s*g/i.exec(specText)?.[1];
+  if (g) return parseFloat(g) / 1000;
+
+  return 0;
+}
+
+/** 原料预览表格行（UI 用，避免和你 types.ts 里的类型冲突） */
+type MfgRow = {
   material_no: string;
   material_name: string;
   uom: string;
@@ -16,11 +32,11 @@ type MfgMaterialRow = {
 const today = () => new Date().toISOString().slice(0, 10);
 
 const defaultItem: OrderItemInput = {
-  product_id: '25079',
-  formula_id: 'F-MEO-30',
-  formula_version: '3.0',
-  spec_text: '20ml',
-  unit: 'pcs',
+  product_id: "25079",
+  formula_id: "F-MEO-30",
+  formula_version: "3.0",
+  spec_text: "20ml",
+  unit: "pcs",
   qty: 1,
   unit_price: 10,
   discount: 0,
@@ -28,142 +44,157 @@ const defaultItem: OrderItemInput = {
 };
 
 export default function OrderCreator() {
-  const [mode, setMode] = useState<'样板单' | '销售订单'>('销售订单');
-  const [customer, setCustomer] = useState('CUST001');
+  // 顶部头信息
+  const [mode, setMode] = useState<"样板单" | "销售订单">("销售订单");
+  const [customer, setCustomer] = useState("CUST001");
   const [orderDate, setOrderDate] = useState(today());
   const [taxRate, setTaxRate] = useState(0.13);
-  const [remarks, setRemarks] = useState('');
-  const [rows, setRows] = useState<OrderItemInput[]>([{ ...defaultItem }]);
-  const [submitting, setSubmitting] = useState(false);
-  const [notice, setNotice] = useState<{ type: 'ok' | 'error'; text: string }>();
+  const [remarks, setRemarks] = useState("");
 
-  // —— 原料需求预览 state ——
+  // 明细
+  const [rows, setRows] = useState<OrderItemInput[]>([{ ...defaultItem }]);
+
+  // 状态提示/提交
+  const [submitting, setSubmitting] = useState(false);
+  const [notice, setNotice] = useState<{ type: "ok" | "error"; text: string }>();
+
+  // 预览
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewRows, setPreviewRows] = useState<MfgMaterialRow[] | null>(null);
+  const [previewRows, setPreviewRows] = useState<MfgRow[] | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  // 规格 → 单件重量(kg) 的简易换算
-  function 规格装量KG(spec: string): number {
-    const m = /(\d+(?:\.\d+)?)\s*ml/i.exec(spec || '');
-    if (m) return parseFloat(m[1]) / 1000; // ml -> kg，密度近似按1
-    return 0;
+  // 预留
+  const [reserving, setReserving] = useState(false);
+  const [reserveId, setReserveId] = useState<string | null>(null);
+
+  // —— 工具：从明细构造 mfg items —— //
+  function buildMfgItems() {
+    return rows
+      .filter((r) => r.product_id && r.formula_id && r.formula_version && Number(r.qty) > 0)
+      .map((r) => ({
+        product_id: r.product_id,
+        formula_id: r.formula_id,
+        formula_version: String(r.formula_version),
+        plan_kg: Number((kgPerUnit(r.spec_text) * Number(r.qty || 0)).toFixed(6)),
+      }));
   }
 
-  // 生成 /mfg/preview 的请求体
-  function buildPreviewPayload() {
-    return {
-      items: rows.map((r) => {
-        const kgPerUnit = 规格装量KG(r.spec_text);
-        const planKg = kgPerUnit * Number(r.qty || 0);
-        return {
-          product_id: r.product_id,
-          formula_id: r.formula_id,
-          formula_version: r.formula_version,
-          plan_kg: Number(planKg.toFixed(6)),
-        };
-      }),
-    };
-  }
-
-  // 点击“生成配方预览”
+  // —— 预览 —— //
   async function onPreviewMfg() {
     try {
       setPreviewError(null);
       setPreviewRows(null);
       setPreviewLoading(true);
 
-      const payload = buildPreviewPayload();
-      const res = await fetch(`${API_BASE}/mfg/preview`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'ngrok-skip-browser-warning': 'true',
-        },
-        body: JSON.stringify(payload),
-      });
+      const items = buildMfgItems();
+      if (!items.length) throw new Error("请先填写订单明细");
 
-      let json: any = null;
-      try {
-        json = await res.json();
-      } catch {
-        throw new Error(`预览接口返回不是 JSON（HTTP ${res.status}）`);
-      }
-      if (!res.ok) {
-        const msg = json?.error || `HTTP ${res.status}`;
-        throw new Error(msg);
-      }
-      if (!json || !Array.isArray(json.materials)) {
-        throw new Error('返回结果缺少 materials');
-      }
-      setPreviewRows(json.materials as MfgMaterialRow[]);
-    } catch (err: any) {
-      setPreviewError(err?.message || String(err));
+      const res = await mfgPreview(items);
+      if (!res.ok) throw new Error(res.text || `HTTP ${res.status}`);
+
+      setPreviewRows((res.data?.materials || []) as MfgRow[]);
+    } catch (e: any) {
+      setPreviewError(e?.message || String(e));
     } finally {
       setPreviewLoading(false);
     }
   }
 
+  // —— 预留/释放 —— //
+  async function onReserve() {
+    if (reserving) return;
+    try {
+      setReserving(true);
+      const items = buildMfgItems();
+      if (!items.length) throw new Error("请先填写订单明细");
+
+      const res = await mfgReserve(items);
+      if (!res.ok) throw new Error(res.text || `HTTP ${res.status}`);
+
+      setReserveId(res.data?.reserve_id || null);
+    } catch (e: any) {
+      alert(`预留失败：${e?.message || e}`);
+    } finally {
+      setReserving(false);
+    }
+  }
+
+  async function onCancelReserve() {
+    if (!reserveId) return;
+    if (!confirm(`释放当前预留（${reserveId}）？`)) return;
+    try {
+      const res = await mfgCancelReserve(reserveId);
+      if (!res.ok) throw new Error(res.text || `HTTP ${res.status}`);
+      setReserveId(null);
+    } catch (e: any) {
+      alert(`释放失败：${e?.message || e}`);
+    }
+  }
+
+  // —— 创建销售订单 —— //
+  async function onSubmit() {
+    if (submitting) return;
+    setSubmitting(true);
+    setNotice(undefined);
+    try {
+      const payload: CreateOrderInput = {
+        customer_id: customer,
+        order_date: orderDate,
+        currency: "CNY",
+        tax_rate: taxRate,
+        remarks,
+        items: rows,
+      };
+      const res = await postJSON<CreateOrderResp>("/orders", payload);
+      if (!res?.ok) throw new Error(res?.text || "提交失败");
+      setNotice({ type: "ok", text: `创建成功，单号：${(res.data as any)?.order_no}` });
+    } catch (e: any) {
+      setNotice({ type: "error", text: e?.message || "提交失败" });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  // —— 打印最近一张 —— //
+  async function onPrintLatest() {
+    const list = await getJSON<{ order_id: number; order_no: string }[]>("/orders");
+    if (!list.ok || !list.data?.length) {
+      setNotice({ type: "error", text: list.text || "无法获取订单列表" });
+      return;
+    }
+    const oid = list.data[0].order_id;
+    window.open(`${API_BASE}/print/order/${oid}.pdf`, "_blank");
+  }
+
+  // —— 计算金额 —— //
   const subtotal = useMemo(
     () =>
-      rows.reduce((s, r) => {
-        const line = Number(r.qty) * Number(r.unit_price) * (1 - Number(r.discount || 0));
-        return s + line;
-      }, 0),
+      rows.reduce((s, r) => s + Number(r.qty) * Number(r.unit_price) * (1 - Number(r.discount || 0)), 0),
     [rows]
   );
   const grandTotal = useMemo(() => subtotal * (1 + Number(taxRate || 0)), [subtotal, taxRate]);
 
+  // —— 明细 helpers —— //
   const addRow = () => setRows((v) => [...v, { ...defaultItem }]);
   const delRow = (i: number) => setRows((v) => (v.length > 1 ? v.filter((_, idx) => idx !== i) : v));
   const updateRow = (i: number, patch: Partial<OrderItemInput>) =>
     setRows((v) => v.map((it, idx) => (idx === i ? { ...it, ...patch } : it)));
 
-  async function onSubmit() {
-    if (submitting) return;
-    setSubmitting(true);
-    setNotice(undefined);
-    const payload: CreateOrderInput = {
-      customer_id: customer,
-      order_date: orderDate,
-      currency: 'CNY',
-      tax_rate: taxRate,
-      remarks,
-      items: rows,
-    };
-    const res = await postJSON<CreateOrderResp>('/orders', payload);
-    if (!res || !res.ok) {
-      setNotice({ type: 'error', text: `提交失败：${safeErrorMessage(res)}` });
-      setSubmitting(false);
-      return;
-    }
-    setNotice({ type: 'ok', text: `创建成功，单号：${(res.data as any)?.order_no}` });
-    setSubmitting(false);
-  }
-
-  async function onPrintLatest() {
-    const list = await getJSON<{ order_id: number; order_no: string }[]>('/orders');
-    if (!list.ok || !list.data?.length) {
-      setNotice({ type: 'error', text: `无法获取订单列表：${safeErrorMessage(list)}` });
-      return;
-    }
-    const oid = list.data[0].order_id;
-    window.open(`${API_BASE}/print/order/${oid}.pdf`, '_blank');
-  }
-
+  // —— UI —— //
   return (
     <main className="max-w-5xl mx-auto p-6 space-y-6">
       <div className="flex items-center gap-3">
         <button
-          className={`px-3 py-1 rounded ${mode === '样板单' ? 'bg-black text-white' : 'bg-gray-200'}`}
-          onClick={() => setMode('样板单')}
+          className={`px-3 py-1 rounded ${mode === "样板单" ? "bg-black text-white" : "bg-gray-200"}`}
+          onClick={() => setMode("样板单")}
           disabled
           title="样板单暂只做示意，当前以销售订单为主"
         >
           样板单
         </button>
         <button
-          className={`px-3 py-1 rounded ${mode === '销售订单' ? 'bg-black text-white' : 'bg-gray-200'}`}
-          onClick={() => setMode('销售订单')}
+          className={`px-3 py-1 rounded ${mode === "销售订单" ? "bg-black text-white" : "bg-gray-200"}`}
+          onClick={() => setMode("销售订单")}
         >
           销售订单
         </button>
@@ -221,19 +252,38 @@ export default function OrderCreator() {
                   <input value={r.spec_text} onChange={(e) => updateRow(i, { spec_text: e.target.value })} className="border px-2 py-1 rounded w-24" />
                 </td>
                 <td className="border px-2 py-1">
-                  <input type="number" min={0} step="1" value={r.qty}
-                    onChange={(e) => updateRow(i, { qty: Number(e.target.value) })} className="border px-2 py-1 rounded w-20" />
+                  <input
+                    type="number"
+                    min={0}
+                    step="1"
+                    value={r.qty}
+                    onChange={(e) => updateRow(i, { qty: Number(e.target.value) })}
+                    className="border px-2 py-1 rounded w-20"
+                  />
                 </td>
                 <td className="border px-2 py-1">
                   <input value={r.unit} onChange={(e) => updateRow(i, { unit: e.target.value })} className="border px-2 py-1 rounded w-16" />
                 </td>
                 <td className="border px-2 py-1">
-                  <input type="number" min={0} step="0.01" value={r.unit_price}
-                    onChange={(e) => updateRow(i, { unit_price: Number(e.target.value) })} className="border px-2 py-1 rounded w-24" />
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={r.unit_price}
+                    onChange={(e) => updateRow(i, { unit_price: Number(e.target.value) })}
+                    className="border px-2 py-1 rounded w-24"
+                  />
                 </td>
                 <td className="border px-2 py-1">
-                  <input type="number" min={0} max={1} step="0.01" value={r.discount ?? 0}
-                    onChange={(e) => updateRow(i, { discount: Number(e.target.value) })} className="border px-2 py-1 rounded w-20" />
+                  <input
+                    type="number"
+                    min={0}
+                    max={1}
+                    step="0.01"
+                    value={r.discount ?? 0}
+                    onChange={(e) => updateRow(i, { discount: Number(e.target.value) })}
+                    className="border px-2 py-1 rounded w-20"
+                  />
                 </td>
                 <td className="border px-2 py-1">
                   <div className="flex items-center gap-2">
@@ -242,14 +292,18 @@ export default function OrderCreator() {
                   </div>
                 </td>
                 <td className="border px-2 py-1">
-                  <button className="px-2 py-1 bg-red-100 rounded" onClick={() => delRow(i)}>删除</button>
+                  <button className="px-2 py-1 bg-red-100 rounded" onClick={() => delRow(i)}>
+                    删除
+                  </button>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
         <div>
-          <button className="px-3 py-1 bg-gray-200 rounded" onClick={addRow}>新增一行</button>
+          <button className="px-3 py-1 bg-gray-200 rounded" onClick={addRow}>
+            新增一行
+          </button>
         </div>
       </section>
 
@@ -258,67 +312,71 @@ export default function OrderCreator() {
         <div>合计：¥{grandTotal.toFixed(2)}</div>
       </section>
 
-      {previewError && (
-        <div style={{ color: 'red', marginTop: 12 }}>预览失败：{previewError}</div>
-      )}
+      {previewError && <div style={{ color: "red", marginTop: 12 }}>预览失败：{previewError}</div>}
 
       {previewRows && (
-        <div style={{ marginTop: 16 }}>
-          <h3>生产配方—原料需求预览</h3>
-          <table border={1} cellPadding={6} style={{ borderCollapse: 'collapse', width: '100%' }}>
-            <thead>
-              <tr>
-                <th>原料编码</th>
-                <th>原料名称</th>
-                <th>单位</th>
-                <th>需求量</th>
-                <th>库存</th>
-                <th>已预留</th>
-                <th>可用</th>
-                <th>缺料</th>
-              </tr>
-            </thead>
-            <tbody>
-              {previewRows.map((r) => (
-                <tr key={r.material_no} style={{ background: r.shortage > 0 ? '#ffecec' : 'transparent' }}>
-                  <td>{r.material_no}</td>
-                  <td>{r.material_name}</td>
-                  <td>{r.uom}</td>
-                  <td>{r.required.toFixed(3)}</td>
-                  <td>{r.stock.toFixed(3)}</td>
-                  <td>{r.reserved.toFixed(3)}</td>
-                  <td>{r.available.toFixed(3)}</td>
-                  <td style={{ color: r.shortage > 0 ? 'red' : undefined }}>
-                    {r.shortage.toFixed(3)}
-                  </td>
+        <>
+          <div style={{ marginTop: 16 }}>
+            <h3>生产配方—原料需求预览</h3>
+            <table border={1} cellPadding={6} style={{ borderCollapse: "collapse", width: "100%" }}>
+              <thead>
+                <tr>
+                  <th>原料编码</th>
+                  <th>原料名称</th>
+                  <th>单位</th>
+                  <th>需求量</th>
+                  <th>库存</th>
+                  <th>已预留</th>
+                  <th>可用</th>
+                  <th>缺料</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-          <div style={{ marginTop: 8, color: '#666' }}>* 红色行表示缺料，需要先安排采购或调整批量。</div>
-        </div>
+              </thead>
+              <tbody>
+                {previewRows.map((r) => (
+                  <tr key={r.material_no} style={{ background: r.shortage > 0 ? "#ffecec" : "transparent" }}>
+                    <td>{r.material_no}</td>
+                    <td>{r.material_name}</td>
+                    <td>{r.uom}</td>
+                    <td>{r.required.toFixed(3)}</td>
+                    <td>{r.stock.toFixed(3)}</td>
+                    <td>{r.reserved.toFixed(3)}</td>
+                    <td>{r.available.toFixed(3)}</td>
+                    <td style={{ color: r.shortage > 0 ? "red" : undefined }}>{r.shortage.toFixed(3)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div style={{ marginTop: 8, color: "#666" }}>* 红色行表示缺料，需要先安排采购或调整批量。</div>
+          </div>
+
+          <div style={{ marginTop: 12, display: "flex", gap: 12 }}>
+            <button className="px-4 py-2 rounded bg-black text-white" onClick={onReserve} disabled={reserving || !!reserveId}>
+              {reserving ? "预留中…" : "预留占库"}
+            </button>
+            <button className="px-4 py-2 rounded bg-gray-200" onClick={onCancelReserve} disabled={!reserveId}>
+              释放预留
+            </button>
+            {reserveId ? <span>当前预留单：#{reserveId}</span> : null}
+          </div>
+        </>
       )}
 
       <section className="flex items-center gap-3">
         <button
-          className={`px-4 py-2 rounded text-white ${submitting ? 'bg-gray-400 cursor-not-allowed' : 'bg-black'}`}
+          className={`px-4 py-2 rounded text-white ${submitting ? "bg-gray-400 cursor-not-allowed" : "bg-black"}`}
           onClick={onSubmit}
           disabled={submitting}
         >
-          {submitting ? '提交中…' : '提交销售订单'}
+          {submitting ? "提交中…" : "提交销售订单"}
         </button>
         <button className="px-4 py-2 rounded bg-gray-200" onClick={onPrintLatest}>
           PDF打印（最近一张）
         </button>
-        <button onClick={onPreviewMfg} disabled={previewLoading || rows.length === 0}>
-          {previewLoading ? '计算中...' : '生成配方预览'}
+        <button className="px-4 py-2 rounded bg-gray-200" onClick={onPreviewMfg} disabled={previewLoading || rows.length === 0}>
+          {previewLoading ? "计算中…" : "生成配方预览"}
         </button>
 
-        {notice && (
-          <span className={notice.type === 'error' ? 'text-red-600' : 'text-green-600'}>
-            {notice.text}
-          </span>
-        )}
+        {notice && <span className={notice.type === "error" ? "text-red-600" : "text-green-600"}>{notice.text}</span>}
       </section>
     </main>
   );
